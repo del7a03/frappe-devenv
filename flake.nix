@@ -82,6 +82,15 @@
           ) (rootPyproject.project.dependencies or [ ]);
           rootDepsAttr = lib.genAttrs rootDepNames (_: [ ]);
 
+          # Extract dev-group packages from the root [dependency-groups] section.
+          # These are flattened across all groups (only string entries; attrset
+          # {include-group=...} entries are ignored since they reference other groups
+          # that are already captured).
+          rootDevDepNames = map (
+            dep: lib.strings.toLower (builtins.head (builtins.match "([A-Za-z0-9_-]+).*" dep))
+          ) (lib.filter builtins.isString (lib.flatten (lib.attrValues (rootPyproject."dependency-groups" or { }))));
+          rootDevDepsAttr = lib.genAttrs rootDevDepNames (_: [ ]);
+
           # Create overlay from workspace
           overlay = workspace.mkPyprojectOverlay {
             sourcePreference = "wheel";
@@ -285,9 +294,21 @@
           # and gives proper __file__ paths, entry-point discovery,
           # and hot-reload support.
           editablePythonSet = pythonSet.overrideScope (
-            workspace.mkEditablePyprojectOverlay {
-              root = "$REPO_ROOT";
-            }
+            lib.composeManyExtensions [
+              (workspace.mkEditablePyprojectOverlay {
+                root = "$REPO_ROOT";
+              })
+              # hatchling's editable-wheel builder imports the `editables`
+              # package — provide it as a build input for packages that
+              # use hatchling (the workspace root in our case).
+              (final: prev: {
+                frappe-bench-devenv = prev.frappe-bench-devenv.overrideAttrs (old: {
+                  nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [
+                    final.editables
+                  ];
+                });
+              })
+            ]
           );
 
           devPythonEnv = editablePythonSet.mkVirtualEnv "frappe-bench-dev-env" (
@@ -295,6 +316,7 @@
               workspace.deps.default // workspace.deps.groups
             )
             // rootDepsAttr
+            // rootDevDepsAttr
           );
 
           # Build PYTHONPATH from apps/ directories for production
@@ -774,6 +796,7 @@
             { config, pkgs, ... }:
             {
               # dotenv.enable = true;
+              process.manager.implementation = "process-compose";
 
               # ─────────────────────────────────────────────────────────────
               # Packages
@@ -1034,44 +1057,57 @@
               # Redis via devenv's redis service
               services.redis = {
                 enable = true;
-                port = 13000; # Cache port - we'll add more instances via processes
+                port = 13000; # Cache port
               };
 
               # Additional Redis instances and Frappe processes
               processes = {
                 # Frappe Web Server
-                web.exec = ''
-                  exec ${devPythonEnv}/bin/bench serve --port 8000
-                '';
+                web = {
+                  ports.http.allocate = 8000;
+                  exec = ''
+                    exec ${devPythonEnv}/bin/bench serve --port ${toString config.processes.web.ports.http.value}
+                  '';
+                };
 
                 # Frappe Scheduler
-                scheduler.exec = ''
-                  exec ${devPythonEnv}/bin/bench schedule
-                '';
+                scheduler = {
+                  exec = ''
+                    exec ${devPythonEnv}/bin/bench schedule
+                  '';
+                };
 
                 # Background Worker
-                worker.exec = ''
-                  exec ${devPythonEnv}/bin/bench worker
-                '';
+                worker = {
+                  exec = ''
+                    exec ${devPythonEnv}/bin/bench worker
+                  '';
+                };
 
                 # SocketIO Server
-                socketio.exec = ''
-                  rm -f "$DEVENV_STATE/sockets/socketio.sock"
-                  exec ${pkgs.nodejs_24}/bin/node apps/frappe/socketio.js
-                '';
+                socketio = {
+                  exec = ''
+                    rm -f "$DEVENV_STATE/sockets/socketio.sock"
+                    exec ${pkgs.nodejs_24}/bin/node apps/frappe/socketio.js
+                  '';
+                };
 
                 # File Watcher (for development auto-rebuild)
-                watch.exec = ''
-                  exec ${devPythonEnv}/bin/bench watch
-                '';
+                watch = {
+                  exec = ''
+                    exec ${devPythonEnv}/bin/bench watch
+                  '';
+                };
 
                 # Mailpit (development email server)
-                mailpit.exec = ''
-                  exec ${pkgs.mailpit}/bin/mailpit \
-                    --smtp 127.0.0.1:1025 \
-                    --listen 127.0.0.1:8025 \
-                    --database "$DEVENV_STATE/mailpit.db"
-                '';
+                mailpit = {
+                  exec = ''
+                    exec ${pkgs.mailpit}/bin/mailpit \
+                      --smtp 127.0.0.1:1025 \
+                      --listen 127.0.0.1:8025 \
+                      --database "$DEVENV_STATE/mailpit.db"
+                  '';
+                };
               };
 
               # Process dependencies
@@ -1137,137 +1173,144 @@
                 # apps.txt so the app is properly recognised.
                 #
                 # Usage: bench-new-app <app-name>
-                bench-new-app.exec = ''
-                  if [ -z "$1" ]; then
-                    echo "Usage: bench-new-app <app-name>"
+                bench-new-app = {
+                  exec = ''
+                    if [ -z "$1" ]; then
+                      echo "Usage: bench-new-app <app-name>"
+                      echo ""
+                      echo "Creates a new Frappe app and integrates it into the devenv workspace."
+                      echo "This wraps 'bench new-app' to work around the read-only Nix environment."
+                      exit 1
+                    fi
+
+                    APP_NAME="$1"
+                    APP_DIR="apps/$APP_NAME"
+
+                    cd "$FRAPPE_BENCH_ROOT"
+
+                    if [ -d "$APP_DIR" ] && [ -f "$APP_DIR/pyproject.toml" ]; then
+                      echo "Error: App '$APP_NAME' already exists in $APP_DIR"
+                      exit 1
+                    fi
+
                     echo ""
-                    echo "Creates a new Frappe app and integrates it into the devenv workspace."
-                    echo "This wraps 'bench new-app' to work around the read-only Nix environment."
-                    exit 1
-                  fi
+                    echo "Creating app scaffold with 'bench new-app --no-git $APP_NAME'..."
+                    echo "⚠  The install step will fail (read-only Nix env) — this is expected."
+                    echo ""
 
-                  APP_NAME="$1"
-                  APP_DIR="apps/$APP_NAME"
+                    # Run bench new-app; ignore the expected pip install failure
+                    bench new-app --no-git "$APP_NAME" || true
 
-                  cd "$FRAPPE_BENCH_ROOT"
+                    # Verify the scaffold was actually created
+                    if [ ! -f "$APP_DIR/pyproject.toml" ]; then
+                      echo "Error: App scaffold was not created at $APP_DIR"
+                      exit 1
+                    fi
 
-                  if [ -d "$APP_DIR" ] && [ -f "$APP_DIR/pyproject.toml" ]; then
-                    echo "Error: App '$APP_NAME' already exists in $APP_DIR"
-                    exit 1
-                  fi
+                    echo ""
+                    echo "Registering $APP_NAME in pyproject.toml workspace..."
 
-                  echo ""
-                  echo "Creating app scaffold with 'bench new-app --no-git $APP_NAME'..."
-                  echo "⚠  The install step will fail (read-only Nix env) — this is expected."
-                  echo ""
+                    # Add to [tool.uv.workspace] members list
+                    dasel put -f pyproject.toml -t string 'tool.uv.workspace.members.append()' "apps/$APP_NAME"
 
-                  # Run bench new-app; ignore the expected pip install failure
-                  bench new-app --no-git "$APP_NAME" || true
+                    # Add to [tool.uv.sources] for workspace linking
+                    dasel put -f pyproject.toml -t bool "tool.uv.sources.$APP_NAME.workspace" true
 
-                  # Verify the scaffold was actually created
-                  if [ ! -f "$APP_DIR/pyproject.toml" ]; then
-                    echo "Error: App scaffold was not created at $APP_DIR"
-                    exit 1
-                  fi
+                    echo "Adding $APP_NAME to sites/apps.txt..."
+                    if ! grep -q "^$APP_NAME$" sites/apps.txt; then
+                      echo "$APP_NAME" >> sites/apps.txt
+                    fi
 
-                  echo ""
-                  echo "Registering $APP_NAME in pyproject.toml workspace..."
+                    echo "Syncing Python dependencies..."
+                    uv sync
 
-                  # Add to [tool.uv.workspace] members list
-                  sed -i "/^members = \[/,/^]/ { /^]/ i\    \"apps/$APP_NAME\"," pyproject.toml
+                    echo ""
+                    echo "Reloading devenv (direnv)..."
+                    direnv reload
 
-                  # Add to [tool.uv.sources] for workspace linking
-                  sed -i "/frappe = { workspace = true }/ a\\$APP_NAME = { workspace = true }" pyproject.toml
-
-                  echo "Adding $APP_NAME to sites/apps.txt..."
-                  if ! grep -q "^$APP_NAME$" sites/apps.txt; then
-                    echo "$APP_NAME" >> sites/apps.txt
-                  fi
-
-                  echo "Syncing Python dependencies..."
-                  uv sync
-
-                  echo ""
-                  echo "Reloading devenv (direnv)..."
-                  direnv reload
-
-                  echo ""
-                  echo "✅ App '$APP_NAME' created and integrated!"
-                  echo ""
-                  echo "Next steps:"
-                  echo "  bench --site $FRAPPE_SITE install-app $APP_NAME"
-                '';
+                    echo ""
+                    echo "✅ App '$APP_NAME' created and integrated!"
+                    echo ""
+                    echo "Next steps:"
+                    echo "  bench install-app $APP_NAME"
+                  '';
+                  packages = [ pkgs.dasel ];
+                  description = "Creates a new Frappe app scaffold and integrates it into the workspace.";
+                };
 
                 # Add a new Frappe app from git URL or GitHub alias
                 # Usage: bench-get-app <url-or-alias>
                 # Examples:
                 #   bench-get-app frappe/payments
                 #   bench-get-app https://github.com/frappe/payments.git
-                bench-get-app.exec = ''
-                  if [ -z "$1" ]; then
-                    echo "Usage: bench-get-app <url-or-alias>"
+                bench-get-app = {
+                  exec = ''
+                    if [ -z "$1" ]; then
+                      echo "Usage: bench-get-app <url-or-alias>"
+                      echo ""
+                      echo "Adds a Frappe app as a git submodule and integrates it into the workspace."
+                      echo ""
+                      echo "Examples:"
+                      echo "  bench-get-app frappe/payments"
+                      echo "  bench-get-app https://github.com/frappe/payments.git"
+                      exit 1
+                    fi
+
+                    INPUT="$1"
+
+                    # ensure we're in the bench root directory
+                    cd "$FRAPPE_BENCH_ROOT"
+
+                    # Convert GitHub alias to full URL
+                    if [[ "$INPUT" == */* ]] && [[ "$INPUT" != *://* ]]; then
+                      URL="https://github.com/$INPUT.git"
+                    else
+                      URL="$INPUT"
+                    fi
+
+                    # Extract app name from URL
+                    APP_NAME=$(basename "$URL" .git)
+                    APP_DIR="apps/$APP_NAME"
+
+                    if [ -d "$APP_DIR" ]; then
+                      echo "Error: App '$APP_NAME' already exists in $APP_DIR"
+                      exit 1
+                    fi
+
+                    echo "Adding git submodule: $URL -> $APP_DIR"
+                    git submodule add "$URL" "$APP_DIR"
+
+                    echo "Fetching app source..."
+                    git submodule update --init --recursive "$APP_DIR"
+
+                    echo "Adding $APP_NAME to pyproject.toml workspace members..."
+                    # Add to [tool.uv.workspace] members list
+                    dasel put -f pyproject.toml -t string 'tool.uv.workspace.members.append()' "apps/$APP_NAME"
+
+                    # Add to [tool.uv.sources] for workspace linking
+                    dasel put -f pyproject.toml -t bool "tool.uv.sources.$APP_NAME.workspace" true
+
+                    echo "Adding $APP_NAME to sites/apps.txt..."
+                    # Add to apps.txt if not already present
+                    if ! grep -q "^$APP_NAME$" sites/apps.txt; then
+                      echo "" >> sites/apps.txt
+                      echo "$APP_NAME" >> sites/apps.txt
+                    fi
+
+                    echo "Syncing Python dependencies..."
+                    uv sync
+
                     echo ""
-                    echo "Adds a Frappe app as a git submodule and integrates it into the workspace."
+                    echo "✅ App '$APP_NAME' added successfully!"
                     echo ""
-                    echo "Examples:"
-                    echo "  bench-get-app frappe/payments"
-                    echo "  bench-get-app https://github.com/frappe/payments.git"
-                    exit 1
-                  fi
-
-                  INPUT="$1"
-
-                  # ensure we're in the bench root directory
-                  cd "$FRAPPE_BENCH_ROOT"
-
-                  # Convert GitHub alias to full URL
-                  if [[ "$INPUT" == */* ]] && [[ "$INPUT" != *://* ]]; then
-                    URL="https://github.com/$INPUT.git"
-                  else
-                    URL="$INPUT"
-                  fi
-
-                  # Extract app name from URL
-                  APP_NAME=$(basename "$URL" .git)
-                  APP_DIR="apps/$APP_NAME"
-
-                  if [ -d "$APP_DIR" ]; then
-                    echo "Error: App '$APP_NAME' already exists in $APP_DIR"
-                    exit 1
-                  fi
-
-                  echo "Adding git submodule: $URL -> $APP_DIR"
-                  git submodule add "$URL" "$APP_DIR"
-
-                  echo "Fetching app source..."
-                  git submodule update --init --recursive "$APP_DIR"
-
-                  echo "Adding $APP_NAME to pyproject.toml workspace members..."
-                  # Add to [tool.uv.workspace] members list
-                  sed -i "/^members = \[/,/^]/ { /^]/ i\    \"apps\/$APP_NAME\"," pyproject.toml
-
-                  # Add to [tool.uv.sources] for workspace linking
-                  sed -i "/frappe = { workspace = true }/ a\\$APP_NAME = { workspace = true }" pyproject.toml
-
-                  echo "Adding $APP_NAME to sites/apps.txt..."
-                  # Add to apps.txt if not already present
-                  if ! grep -q "^$APP_NAME$" sites/apps.txt; then
-                    echo "" >> sites/apps.txt
-                    echo "$APP_NAME" >> sites/apps.txt
-                  fi
-
-                  echo "Syncing Python dependencies..."
-                  uv sync
-
-                  echo ""
-                  echo "✅ App '$APP_NAME' added successfully!"
-                  echo ""
-                  echo "Next steps:"
-                  echo "  1. Exit this shell: exit"
-                  echo "  2. Restart devenv: devenv shell"
-                  echo "  3. Run: bench --site frappe.localhost migrate"
-                  echo "  4. Install the app: bench --site frappe.localhost install-app $APP_NAME"
-                '';
+                    echo "Next steps:"
+                    echo "  1. Exit this shell: exit"
+                    echo "  2. Restart devenv: direnv reload --no-eval-cache"
+                    echo "  3. Install the app: bench install-app $APP_NAME"
+                  '';
+                  packages = [ pkgs.dasel ];
+                  description = "Adds a Frappe app from a git URL or GitHub alias as a git submodule and integrates it into the workspace.";
+                };
 
                 # Restore a site from a SQL backup file
                 # Usage: bench-restore <sql-file-path> [additional-bench-restore-options]

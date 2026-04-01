@@ -1,20 +1,48 @@
 {
-	"python.defaultInterpreterPath": "python",
+	"[python]": {
+		"editor.codeActionsOnSave": {
+			// Optionally, enable all other auto-fixable problems on save
+			"source.fixAll.ruff": "explicit",
+			// Enable Ruff to organize imports on save
+			"source.organizeImports.ruff": "explicit"
+		},
+		"editor.defaultFormatter": "charliermarsh.ruff"
+	},
+	"editor.formatOnSave": true,
+	"js/ts.tsdk.path": "${workspaceFolder}/apps/frappe/node_modules/typescript/lib",
+	"js/ts.tsserver.node.path": "node",
+	"npm.packageManager": "yarn",
+	"python-envs.defaultEnvManager": "ms-python.python:venv",
+	"python.defaultInterpreterPath": "${workspaceFolder}/env/bin/python",
 	"sqltools.connections": [
 		{
+			"database": "_0edd63f3387bcb99",
+			"driver": "MariaDB",
 			"mysqlOptions": {
 				"authProtocol": "default",
 				"enableSsl": "Disabled"
 			},
-			"ssh": "Disabled",
+			"name": "frappe.localhost",
+			"password": "6pXowDfwh6YQ8iRA",
+			"port": 3306,
 			"previewLimit": 50,
 			"server": "localhost",
-			"port": 3306,
-			"driver": "MariaDB",
-			"name": "library_management",
-			"database": "_0edd63f3387bcb99",
-			"password": "6pXowDfwh6YQ8iRA",
+			"socketPath": "${workspaceFolder}/.devenv/run/mysql.sock",
 			"username": "_0edd63f3387bcb99"
+		},
+		{
+			"database": "hpiruk",
+			"driver": "MariaDB",
+			"mysqlOptions": {
+				"authProtocol": "default"
+			},
+			"name": "devcontainer",
+			"password": "123",
+			"port": 3306,
+			"previewLimit": 50,
+			"server": "mariadb",
+			"username": "root"
 		}
-	]
+	],
+	"sqltools.useNodeRuntime": true
 }
