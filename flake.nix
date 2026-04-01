@@ -271,8 +271,7 @@
           # No dev tools (ruff, mypy, semgrep, pytest, …).
           # Used by all OCI container images.
           prodPythonEnv = pythonSet.mkVirtualEnv "frappe-bench-prod-env" (
-            lib.filterAttrs (name: _: name != "frappe-bench-devenv") workspace.deps.default
-            // rootDepsAttr
+            lib.filterAttrs (name: _: name != "frappe-bench-devenv") workspace.deps.default // rootDepsAttr
           );
 
           # ── Development Python environment ──────────────────────────
@@ -344,6 +343,24 @@
                   else
                     "0.1.0";
                 yarn = pkgs.yarn;
+                # Skip postinstall scripts: apps like hrms run nested `yarn install`
+                # in frontend/roster subdirectories which require network access not
+                # available in the nix sandbox.
+                yarnFlags = [
+                  "--offline"
+                  "--frozen-lockfile"
+                  "--ignore-engines"
+                  "--ignore-scripts"
+                ];
+                # yarn creates node_modules/<app-name> → .. (a relative self-link so
+                # the package can require() itself).  mkYarnPackage's installPhase
+                # copies this symlink verbatim with `cp -a`, but the relocated `..`
+                # now points to $out/libexec/ instead of $out/libexec/<app>/, so
+                # fixup_bin.js cannot find package.json there and crashes.
+                # Remove the self-link before the copy.
+                preInstall = ''
+                  rm -rf "node_modules/${app}"
+                '';
               };
             in
             pkgs.runCommand "${app}-node-modules" { } ''
@@ -472,17 +489,19 @@
             noto-fonts
           ];
 
-          # Shared environment variables for production containers
-          containerEnvVars = lib.concatStringsSep "\n" [
-            ''export FRAPPE_BENCH_ROOT="/bench"''
-            ''export SITES_PATH="/bench/sites"''
-            ''export PYTHONPATH="${appsPath "/bench"}"''
-            ''export DEV_SERVER="0"''
-            ''export FRAPPE_ENV_TYPE="production"''
-            ''export FRAPPE_STREAM_LOGGING="1"''
-            ''export FRAPPE_TUNE_GC="1"''
-            ''export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"''
-            ''export LD_LIBRARY_PATH="${
+          # Shared environment variables for production containers.
+          # Baked into the OCI image config as KEY=value entries so the
+          # entrypoint script no longer needs to export them.
+          containerEnvList = [
+            "FRAPPE_BENCH_ROOT=/bench"
+            "SITES_PATH=/bench/sites"
+            "PYTHONPATH=${appsPath "/bench"}"
+            "DEV_SERVER=0"
+            "FRAPPE_ENV_TYPE=production"
+            "FRAPPE_STREAM_LOGGING=1"
+            "FRAPPE_TUNE_GC=1"
+            "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+            "LD_LIBRARY_PATH=${
               lib.makeLibraryPath [
                 pkgs.zlib
                 pkgs.openssl
@@ -498,62 +517,49 @@
                 pkgs.libjpeg
                 pkgs.libpng
               ]
-            }"''
+            }"
           ];
 
           # Entrypoint for Frappe Python containers.
-          # All build-time assembly (env symlink, app source, node_modules)
-          # is handled by benchRoot — only runtime state dirs created here.
+          # Env vars and PATH are baked into the OCI image config — only
+          # runtime-mutable state dirs are created here at startup.
           containerEntrypoint = pkgs.writeShellScript "frappe-entrypoint" ''
             set -euo pipefail
-            export PATH="${prodPythonEnv}/bin:${pkgs.coreutils}/bin:${pkgs.bashInteractive}/bin:${pkgs.gnused}/bin:${pkgs.gnugrep}/bin:${pkgs.findutils}/bin:${pkgs.which}/bin:$PATH"
-            ${containerEnvVars}
-
-            # Runtime-only: mutable dirs for logs and process state
             mkdir -p /bench/logs /bench/config/pids
-
-            cd /bench/sites
             exec "$@"
           '';
 
           # Node.js entrypoint for socketio
           socketioEntrypoint = pkgs.writeShellScript "socketio-entrypoint" ''
             set -euo pipefail
-            export PATH="${pkgs.nodejs_24}/bin:${pkgs.coreutils}/bin:${pkgs.bashInteractive}/bin:$PATH"
-            cd /bench
             exec "$@"
           '';
 
           # Nginx entrypoint
           nginxEntrypoint = pkgs.writeShellScript "nginx-entrypoint" ''
             set -euo pipefail
-            export PATH="${pkgs.nginx}/bin:${pkgs.coreutils}/bin:${pkgs.bashInteractive}/bin:$PATH"
-            mkdir -p /tmp/nginx
+            mkdir -p /tmp/nginx /var/log/nginx /var/cache/nginx
             exec "$@"
           '';
 
-          # Helper to build a Frappe Python container with shared structure.
-          # All containers get: benchRoot (app source + env + node_modules +
-          # config), prodPythonEnv, and runtime deps — fully declarative.
+          # Helper to build a Frappe Python container via dockerTools.buildLayeredImage.
+          # Produces a Docker image tarball; load with: docker load < result
+          # Build: nix build .#<package-attr>
           mkFrappeContainer =
             {
               name,
-              startupCommand,
+              cmd,
               workingDir ? "/bench/sites",
-              entrypoint ? [ containerEntrypoint ],
               extraPaths ? [ ],
-              extraLayerDeps ? [ ],
+              extraEnv ? [ ],
+              exposedPorts ? { },
             }:
-            {
-              inherit
-                name
-                workingDir
-                entrypoint
-                startupCommand
-                ;
-              version = "latest";
-              registry = "docker-daemon:";
-              copyToRoot = [
+            pkgs.dockerTools.buildLayeredImage {
+              inherit name;
+              tag = "latest";
+              # 125 is the OCI-spec maximum; more layers = better cache reuse
+              maxLayers = 125;
+              contents = [
                 (pkgs.buildEnv {
                   name = builtins.replaceStrings [ "/" ] [ "-" ] name + "-env";
                   paths = containerRuntimeDeps ++ [ prodPythonEnv ] ++ extraPaths;
@@ -566,28 +572,18 @@
                 })
                 benchRoot
               ];
-              layers = [
-                # Layer 1: System runtime deps (rarely changes)
-                {
-                  deps = containerRuntimeDeps ++ extraLayerDeps;
-                  maxLayers = 10;
-                  reproducible = true;
-                }
-                # Layer 2: Python environment (changes on uv.lock updates)
-                {
-                  deps = [ prodPythonEnv ];
-                  maxLayers = 20;
-                  reproducible = true;
-                }
-                # Layer 3: App source + config + node_modules (changes on code/yarn.lock updates)
-                {
-                  deps = [ benchRoot ];
-                  maxLayers = 5;
-                  reproducible = true;
-                }
-              ];
-              enableLayerDeduplication = true;
-              maxLayers = 40;
+              # Create runtime-mutable dirs that can't live in the read-only store
+              fakeRootCommands = ''
+                mkdir -p /tmp /bench/logs /bench/config/pids
+                chmod 1777 /tmp
+              '';
+              config = {
+                Entrypoint = [ "${containerEntrypoint}" ];
+                Cmd = cmd;
+                WorkingDir = workingDir;
+                ExposedPorts = exposedPorts;
+                Env = containerEnvList ++ extraEnv;
+              };
             };
 
         in
@@ -596,10 +592,188 @@
           packages.prodPythonEnv = prodPythonEnv;
           packages.devPythonEnv = devPythonEnv;
 
+          # ─────────────────────────────────────────────────────────────
+          # Production Container Images (nixpkgs dockerTools)
+          # ─────────────────────────────────────────────────────────────
+          #
+          # Build a single image:
+          #   nix build .#web          → result is a Docker image tarball
+          #   docker load < result
+          #
+          # Build all at once (per system):
+          #   nix build .#web .#scheduler .#worker-default \
+          #             .#worker-short .#worker-long \
+          #             .#socketio .#nginx .#bench-cli
+          # ─────────────────────────────────────────────────────────────
+
+          # Gunicorn WSGI server (:8000)
+          packages.web = mkFrappeContainer {
+            name = "frappe/web";
+            cmd = [
+              "${prodPythonEnv}/bin/gunicorn"
+              "--bind"
+              "0.0.0.0:8000"
+              "--workers"
+              "4"
+              "--max-requests"
+              "5000"
+              "--max-requests-jitter"
+              "500"
+              "--timeout"
+              "120"
+              "--preload"
+              "--graceful-timeout"
+              "30"
+              "--keep-alive"
+              "5"
+              "--access-logfile"
+              "-"
+              "--error-logfile"
+              "-"
+              "frappe.app:application"
+            ];
+            exposedPorts = {
+              "8000/tcp" = { };
+            };
+          };
+
+          # Scheduler: enqueues cron/scheduled jobs into Redis
+          packages.scheduler = mkFrappeContainer {
+            name = "frappe/scheduler";
+            cmd = [
+              "${prodPythonEnv}/bin/bench"
+              "schedule"
+            ];
+          };
+
+          # Background workers
+          packages.worker-default = mkFrappeContainer {
+            name = "frappe/worker-default";
+            cmd = [
+              "${prodPythonEnv}/bin/bench"
+              "worker"
+              "--queue"
+              "default"
+            ];
+          };
+          packages.worker-short = mkFrappeContainer {
+            name = "frappe/worker-short";
+            cmd = [
+              "${prodPythonEnv}/bin/bench"
+              "worker"
+              "--queue"
+              "short"
+            ];
+          };
+          packages.worker-long = mkFrappeContainer {
+            name = "frappe/worker-long";
+            cmd = [
+              "${prodPythonEnv}/bin/bench"
+              "worker"
+              "--queue"
+              "long"
+            ];
+          };
+
+          # Socket.IO realtime bridge (:9000) — Node.js, not Python
+          packages.socketio = pkgs.dockerTools.buildLayeredImage {
+            name = "frappe/socketio";
+            tag = "latest";
+            maxLayers = 125;
+            contents = [
+              (pkgs.buildEnv {
+                name = "socketio-env";
+                paths = with pkgs; [
+                  coreutils
+                  bashInteractive
+                  cacert
+                  nodejs_24
+                ];
+                pathsToLink = [
+                  "/bin"
+                  "/lib"
+                  "/share"
+                  "/etc"
+                ];
+              })
+              benchRoot
+            ];
+            config = {
+              Entrypoint = [ "${socketioEntrypoint}" ];
+              Cmd = [
+                "${pkgs.nodejs_24}/bin/node"
+                "/bench/apps/frappe/socketio.js"
+              ];
+              WorkingDir = "/bench";
+              ExposedPorts = {
+                "9000/tcp" = { };
+              };
+              Env = [
+                "NODE_ENV=production"
+                "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+              ];
+            };
+          };
+
+          # Nginx reverse proxy (:80) — static assets, WS upgrade, gzip
+          packages.nginx = pkgs.dockerTools.buildLayeredImage {
+            name = "frappe/nginx";
+            tag = "latest";
+            maxLayers = 125;
+            contents = [
+              (pkgs.buildEnv {
+                name = "nginx-env";
+                paths = with pkgs; [
+                  coreutils
+                  bashInteractive
+                  nginx
+                ];
+                pathsToLink = [
+                  "/bin"
+                  "/lib"
+                  "/share"
+                  "/etc"
+                ];
+              })
+              benchRoot
+            ];
+            fakeRootCommands = ''
+              mkdir -p /tmp/nginx /var/log/nginx /var/cache/nginx
+              chmod 1777 /tmp
+            '';
+            config = {
+              Entrypoint = [ "${nginxEntrypoint}" ];
+              Cmd = [
+                "${pkgs.nginx}/bin/nginx"
+                "-c"
+                "/bench/config/nginx.conf"
+                "-g"
+                "daemon off;"
+              ];
+              WorkingDir = "/bench";
+              ExposedPorts = {
+                "80/tcp" = { };
+              };
+            };
+          };
+
+          # Bench CLI — migrations, bench build, one-off commands
+          # docker run --rm -v sites:/bench/sites frappe/bench:latest bench --site X migrate
+          packages.bench-cli = mkFrappeContainer {
+            name = "frappe/bench";
+            cmd = [
+              "${prodPythonEnv}/bin/bench"
+              "--help"
+            ];
+            # nodejs_24 needed for bench build (esbuild); node_modules already
+            # present in benchRoot via mkYarnPackage — no yarn install required.
+            extraPaths = [ pkgs.nodejs_24 ];
+          };
+
           devenv.shells.default =
             { config, pkgs, ... }:
             {
-              dotenv.enable = true;
+              # dotenv.enable = true;
 
               # ─────────────────────────────────────────────────────────────
               # Packages
@@ -709,6 +883,7 @@
                 FRAPPE_SOCKETS_DIR = config.env.DEVENV_STATE + "/sockets";
                 FRAPPE_WEB_SOCKET = config.env.DEVENV_STATE + "/sockets/frappe.sock";
                 # FRAPPE_SOCKETIO_UDS = config.env.DEVENV_STATE + "/sockets/socketio.sock";
+                MYSQL_ROOT_PASSWORD = ""; # Required by MySQL client libraries
 
                 # Bench root - using config.devenv.root
                 FRAPPE_BENCH_ROOT = config.devenv.root;
@@ -788,12 +963,21 @@
                   '') appsWithNode
                 )}
 
+                # Check if Frappe assets are built, if not, build them
+                if [ ! -f "sites/assets/frappe/js/desk.bundle.js" ]; then
+                  echo "Building Frappe assets..."
+                  bench build
+                fi
+
                 echo ""
                 echo "╔════════════════════════════════════════════════════════════╗"
                 echo "║         frappe Frappe Bench Development Environment        ║"
                 echo "╠════════════════════════════════════════════════════════════╣"
                 echo "║  Start all services:                                       ║"
                 echo "║    devenv up                                               ║"
+                echo "║                                                            ║"
+                echo "║  First time? After 'devenv up', in another terminal run:   ║"
+                echo "║    provision-site                                          ║"
                 echo "║                                                            ║"
                 echo "║  Default site: frappe.localhost                            ║"
                 echo "║                                                            ║"
@@ -834,17 +1018,17 @@
                   };
                 };
                 initialDatabases = [
-                  { name = "frappe"; } # Frappe site database
+                  { name = "_0edd63f3387bcb99"; } # Frappe site database
                 ];
-                # ensureUsers = [
-                #   {
-                #     name = "frappe-root";
-                #     password = "123";
-                #     ensurePermissions = {
-                #       "*.*" = "ALL PRIVILEGES";
-                #     };
-                #   }
-                # ];
+                ensureUsers = [
+                  {
+                    name = "_0edd63f3387bcb99";
+                    password = "6pXowDfwh6YQ8iRA";
+                    ensurePermissions = {
+                      "_0edd63f3387bcb99.*" = "ALL PRIVILEGES";
+                    };
+                  }
+                ];
               };
 
               # Redis via devenv's redis service
@@ -909,6 +1093,110 @@
               # Scripts (convenience commands)
               # ─────────────────────────────────────────────────────────────
               scripts = {
+
+                # Provision the default Frappe site from scratch.
+                # Requires services to be running (run `devenv up` first).
+                # Creates the site, then installs every app from sites/apps.txt.
+                #
+                # Usage: provision-site [admin-password]
+                provision-site.exec = ''
+                  set -euo pipefail
+                  cd "$FRAPPE_BENCH_ROOT"
+
+                  # tell the user to leave the root password prompt blank
+                  echo "⚠  When prompted for the MySQL root password, leave it blank and press Enter (hitting enter submits an empty password, which is correct)."
+
+                  ADMIN_PASS="''${1:-admin}"
+
+                  echo "Creating site $FRAPPE_SITE..."
+                  bench new-site "$FRAPPE_SITE" \
+                    --db-type mariadb \
+                    --db-socket "$FRAPPE_DB_SOCKET" \
+                    --db-root-username root \
+                    --admin-password "$ADMIN_PASS" \
+                    --set-default \
+                    --force
+
+                  # Install every app listed in apps.txt (skip frappe — it's the framework)
+                  while IFS= read -r app; do
+                    [ -z "$app" ] && continue
+                    [ "$app" = "frappe" ] && continue
+                    echo "Installing app: $app"
+                    bench --site "$FRAPPE_SITE" install-app "$app"
+                  done < sites/apps.txt
+
+                  echo ""
+                  echo "✅ Site $FRAPPE_SITE provisioned!"
+                  echo "   Admin password: $ADMIN_PASS"
+                  echo "   URL: http://localhost:$FRAPPE_WEBSERVER_PORT"
+                '';
+
+                # Create a new Frappe app scaffold and integrate it into the workspace.
+                # Wraps `bench new-app --no-git` which will fail on the pip install
+                # step (read-only Nix env), then wires up pyproject.toml, uv, and
+                # apps.txt so the app is properly recognised.
+                #
+                # Usage: bench-new-app <app-name>
+                bench-new-app.exec = ''
+                  if [ -z "$1" ]; then
+                    echo "Usage: bench-new-app <app-name>"
+                    echo ""
+                    echo "Creates a new Frappe app and integrates it into the devenv workspace."
+                    echo "This wraps 'bench new-app' to work around the read-only Nix environment."
+                    exit 1
+                  fi
+
+                  APP_NAME="$1"
+                  APP_DIR="apps/$APP_NAME"
+
+                  cd "$FRAPPE_BENCH_ROOT"
+
+                  if [ -d "$APP_DIR" ] && [ -f "$APP_DIR/pyproject.toml" ]; then
+                    echo "Error: App '$APP_NAME' already exists in $APP_DIR"
+                    exit 1
+                  fi
+
+                  echo ""
+                  echo "Creating app scaffold with 'bench new-app --no-git $APP_NAME'..."
+                  echo "⚠  The install step will fail (read-only Nix env) — this is expected."
+                  echo ""
+
+                  # Run bench new-app; ignore the expected pip install failure
+                  bench new-app --no-git "$APP_NAME" || true
+
+                  # Verify the scaffold was actually created
+                  if [ ! -f "$APP_DIR/pyproject.toml" ]; then
+                    echo "Error: App scaffold was not created at $APP_DIR"
+                    exit 1
+                  fi
+
+                  echo ""
+                  echo "Registering $APP_NAME in pyproject.toml workspace..."
+
+                  # Add to [tool.uv.workspace] members list
+                  sed -i "/^members = \[/,/^]/ { /^]/ i\    \"apps/$APP_NAME\"," pyproject.toml
+
+                  # Add to [tool.uv.sources] for workspace linking
+                  sed -i "/frappe = { workspace = true }/ a\\$APP_NAME = { workspace = true }" pyproject.toml
+
+                  echo "Adding $APP_NAME to sites/apps.txt..."
+                  if ! grep -q "^$APP_NAME$" sites/apps.txt; then
+                    echo "$APP_NAME" >> sites/apps.txt
+                  fi
+
+                  echo "Syncing Python dependencies..."
+                  uv sync
+
+                  echo ""
+                  echo "Reloading devenv (direnv)..."
+                  direnv reload
+
+                  echo ""
+                  echo "✅ App '$APP_NAME' created and integrated!"
+                  echo ""
+                  echo "Next steps:"
+                  echo "  bench --site $FRAPPE_SITE install-app $APP_NAME"
+                '';
 
                 # Add a new Frappe app from git URL or GitHub alias
                 # Usage: bench-get-app <url-or-alias>
@@ -982,10 +1270,10 @@
                 '';
 
                 # Restore a site from a SQL backup file
-                # Usage: frappe-restore <sql-file-path> [additional-bench-restore-options]
+                # Usage: bench-restore <sql-file-path> [additional-bench-restore-options]
                 bench-restore.exec = ''
                   if [ -z "$1" ]; then
-                    echo "Usage: frappe-restore <sql-file-path> [options]"
+                    echo "Usage: bench-restore <sql-file-path> [options]"
                     echo ""
                     echo "Restores the Frappe site from a SQL backup file."
                     echo "Database credentials are automatically provided from environment variables."
@@ -1098,221 +1386,6 @@
                   echo "✅ bench-update complete"
                 '';
               };
-              # ─────────────────────────────────────────────────────────────
-              # Production OCI Containers (devenv container <name> build)
-              # ─────────────────────────────────────────────────────────────
-              #
-              # Fully declarative: benchRoot provides the complete /bench
-              # directory (app source + node_modules + env + config),
-              # prodPythonEnv provides the Python runtime, and
-              # containerRuntimeDeps provides system libraries.
-              #
-              # No imperative steps at container start — all dependency
-              # resolution happens at Nix build time from lock files.
-              #
-              # Usage:
-              #   devenv container web build
-              #   devenv container web copy docker-daemon:frappe/web:latest
-              #   devenv container web run
-              #
-              # All containers expect these runtime env vars:
-              #   FRAPPE_DB_HOST, FRAPPE_DB_PORT, FRAPPE_DB_TYPE
-              #   FRAPPE_REDIS_CACHE, FRAPPE_REDIS_QUEUE, FRAPPE_REDIS_SOCKETIO
-              #   FRAPPE_SITE (default site name)
-              #
-              # Site config and data should be mounted at /bench/sites/
-              # ─────────────────────────────────────────────────────────────
-              containers = {
-
-                # Gunicorn WSGI server (:8000)
-                web = mkFrappeContainer {
-                  name = "frappe/web";
-                  startupCommand = [
-                    "${prodPythonEnv}/bin/gunicorn"
-                    "--bind"
-                    "0.0.0.0:8000"
-                    "--workers"
-                    "4"
-                    "--max-requests"
-                    "5000"
-                    "--max-requests-jitter"
-                    "500"
-                    "--timeout"
-                    "120"
-                    "--preload"
-                    "--graceful-timeout"
-                    "30"
-                    "--keep-alive"
-                    "5"
-                    "--access-logfile"
-                    "-"
-                    "--error-logfile"
-                    "-"
-                    "frappe.app:application"
-                  ];
-                };
-
-                # Enqueues scheduled/cron jobs into Redis
-                scheduler = mkFrappeContainer {
-                  name = "frappe/scheduler";
-                  startupCommand = [
-                    "${prodPythonEnv}/bin/bench"
-                    "schedule"
-                  ];
-                };
-
-                # Processes background jobs from the "default" queue
-                worker-default = mkFrappeContainer {
-                  name = "frappe/worker-default";
-                  startupCommand = [
-                    "${prodPythonEnv}/bin/bench"
-                    "worker"
-                    "--queue"
-                    "default"
-                  ];
-                };
-
-                # Processes fast background jobs from the "short" queue
-                worker-short = mkFrappeContainer {
-                  name = "frappe/worker-short";
-                  startupCommand = [
-                    "${prodPythonEnv}/bin/bench"
-                    "worker"
-                    "--queue"
-                    "short"
-                  ];
-                };
-
-                # Processes heavy background jobs from the "long" queue
-                worker-long = mkFrappeContainer {
-                  name = "frappe/worker-long";
-                  startupCommand = [
-                    "${prodPythonEnv}/bin/bench"
-                    "worker"
-                    "--queue"
-                    "long"
-                  ];
-                };
-
-                # Socket.IO realtime server (:9000)
-                # Node.js — bridges Redis pub/sub to WebSocket clients
-                socketio = {
-                  name = "frappe/socketio";
-                  version = "latest";
-                  registry = "docker-daemon:";
-                  workingDir = "/bench";
-                  entrypoint = [ socketioEntrypoint ];
-                  startupCommand = [
-                    "${pkgs.nodejs_24}/bin/node"
-                    "/bench/apps/frappe/socketio.js"
-                  ];
-                  copyToRoot = [
-                    (pkgs.buildEnv {
-                      name = "socketio-env";
-                      paths = with pkgs; [
-                        coreutils
-                        bashInteractive
-                        cacert
-                        nodejs_24
-                      ];
-                      pathsToLink = [
-                        "/bin"
-                        "/lib"
-                        "/share"
-                        "/etc"
-                      ];
-                    })
-                    benchRoot
-                  ];
-                  layers = [
-                    {
-                      deps = with pkgs; [
-                        coreutils
-                        bashInteractive
-                        cacert
-                        nodejs_24
-                      ];
-                      maxLayers = 5;
-                      reproducible = true;
-                    }
-                    {
-                      deps = [ benchRoot ];
-                      maxLayers = 5;
-                      reproducible = true;
-                    }
-                  ];
-                  enableLayerDeduplication = true;
-                  maxLayers = 15;
-                };
-
-                # Nginx reverse proxy (:80)
-                # Static assets, WebSocket upgrade, X-Accel-Redirect, gzip
-                nginx = {
-                  name = "frappe/nginx";
-                  version = "latest";
-                  registry = "docker-daemon:";
-                  workingDir = "/bench";
-                  entrypoint = [ nginxEntrypoint ];
-                  startupCommand = [
-                    "${pkgs.nginx}/bin/nginx"
-                    "-c"
-                    "/bench/config/nginx.conf"
-                    "-g"
-                    "daemon off;"
-                  ];
-                  copyToRoot = [
-                    (pkgs.buildEnv {
-                      name = "nginx-env";
-                      paths = with pkgs; [
-                        coreutils
-                        bashInteractive
-                        nginx
-                      ];
-                      pathsToLink = [
-                        "/bin"
-                        "/lib"
-                        "/share"
-                        "/etc"
-                      ];
-                    })
-                    benchRoot
-                  ];
-                  layers = [
-                    {
-                      deps = with pkgs; [
-                        coreutils
-                        bashInteractive
-                        nginx
-                      ];
-                      maxLayers = 5;
-                      reproducible = true;
-                    }
-                    {
-                      deps = [ benchRoot ];
-                      maxLayers = 5;
-                      reproducible = true;
-                    }
-                  ];
-                  enableLayerDeduplication = true;
-                  maxLayers = 15;
-                };
-
-                # Bench CLI — one-off commands, migrations, bench build
-                # Usage: docker run --rm -v sites:/bench/sites \
-                #   frappe/bench:latest bench --site X migrate
-                bench = mkFrappeContainer {
-                  name = "frappe/bench";
-                  startupCommand = [
-                    "${prodPythonEnv}/bin/bench"
-                    "--help"
-                  ];
-                  # Node.js needed for bench build (esbuild); node_modules
-                  # are already in benchRoot via mkYarnPackage — no yarn needed.
-                  extraPaths = [ pkgs.nodejs_24 ];
-                  extraLayerDeps = [ pkgs.nodejs_24 ];
-                };
-
-              }; # end containers
             };
         };
     });

@@ -46,6 +46,7 @@ members = [
     "apps/frappe",
     "apps/erpnext",
     "apps/hrms",
+    "apps/library_management",
 ]
 
 [tool.uv.sources]
@@ -53,7 +54,7 @@ members = [
 frappe = { workspace = true }
 erpnext = { workspace = true }
 hrms = { workspace = true }
-
+library_management = { workspace = true }
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"

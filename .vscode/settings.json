@@ -1,3 +1,20 @@
 {
-	"python.defaultInterpreterPath": "python"
+	"python.defaultInterpreterPath": "python",
+	"sqltools.connections": [
+		{
+			"mysqlOptions": {
+				"authProtocol": "default",
+				"enableSsl": "Disabled"
+			},
+			"ssh": "Disabled",
+			"previewLimit": 50,
+			"server": "localhost",
+			"port": 3306,
+			"driver": "MariaDB",
+			"name": "library_management",
+			"database": "_0edd63f3387bcb99",
+			"password": "6pXowDfwh6YQ8iRA",
+			"username": "_0edd63f3387bcb99"
+		}
+	]
 }

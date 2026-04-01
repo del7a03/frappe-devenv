@@ -1,0 +1,7 @@
+{
+ "db_name": "_88a928561a2a5a48",
+ "db_password": "rlKSw9GBqfaSsUiM",
+ "db_socket": "/run/user/1000//devenv-5f2b5bb/mysql.sock",
+ "db_type": "mariadb",
+ "db_user": "_88a928561a2a5a48"
+}
